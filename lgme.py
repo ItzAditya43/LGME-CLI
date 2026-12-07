@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     import argparse
     from typing import Any, Iterable
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 APP = "lgme"
 HOME = Path.home()
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / APP
@@ -406,12 +406,72 @@ def find_launchables(root: Path, include_installers: bool = False, hint: str | N
             continue
         similarity = SequenceMatcher(None, slug(path.stem), hint).ratio()
         found.append(((depth, -round(similarity, 1), name), path))
+    # Several copies of the same program (e.g. a tiny Steam stub and the real game): the
+    # biggest one is almost always the real game, so the smaller copies go to the back.
+    sizes = {p: file_size(p) for _, p in found}
+    biggest: dict[str, int] = {}
+    for _, p in found:
+        biggest[p.name.lower()] = max(biggest.get(p.name.lower(), 0), sizes[p])
+    found = [((sizes[p] < biggest[p.name.lower()], *key), p) for key, p in found]
     return [p for _, p in sorted(found, key=lambda item: item[0])]
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def find_installers(root: Path) -> list[Path]:
     return [p for p in find_launchables(root, include_installers=True)
             if p.suffix.lower() == ".exe" and INSTALLER_EXE.match(p.name)]
+
+
+REDIST_DIR = re.compile(r"redist|^directx$|^vcredist|^prereq|^prerequisites$|^dotnet$", re.I)
+
+
+def detect_redist(root: Path) -> tuple[list[str], list[str]]:
+    """Windows components a game ships installers for (in _CommonRedist, Redist, ...).
+
+    Returns (winetricks names to install, rarely-needed extras just to mention).
+    """
+    names: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        depth = len(current.relative_to(root).parts)
+        if depth >= 3:
+            dirnames[:] = []
+        if any(REDIST_DIR.search(part) for part in current.relative_to(root).parts):
+            names += [n.lower() for n in dirnames + filenames]
+            names.append(current.name.lower())
+        dirnames[:] = [d for d in dirnames if d.lower() not in ("pfx", "drive_c", "prefix")]
+    text = " ".join(names)
+    verbs: list[str] = []
+    if re.search(r"vc_?redist|vcredist|visualcpp|vc_?20\d\d|msvc|vcrun", text):
+        years = sorted(set(re.findall(r"20(?:05|08|10|12|13)", text)))
+        verbs += [f"vcrun{y}" for y in years]
+        if not years or re.search(r"20(?:15|17|19|22)|aio|14\.\d", text):
+            verbs.append("vcrun2022")
+    if re.search(r"directx|dxsetup|dxwebsetup|dx_?redist|jun2010", text):
+        verbs += ["d3dx9", "d3dx11_43"]
+    if "physx" in text:
+        verbs.append("physx")
+    extras = [label for pattern, label in ((r"dotnet|netfx|ndp\d", ".NET (dotnet48)"),
+                                           (r"xna", "XNA (xna40)"),
+                                           (r"oalinst|openal", "OpenAL (openal)")) if re.search(pattern, text)]
+    return verbs, extras
+
+
+def note_redist(root: Path, entry: dict[str, Any], name: str) -> None:
+    verbs, extras = detect_redist(root)
+    if verbs:
+        entry["pending_fixes"] = verbs
+        say(f"This game comes with extra Windows parts it needs: {', '.join(verbs)}.")
+        tip("LGME will set them up the first time you play (once, takes a few minutes).")
+    if extras:
+        tip(f"It also includes {', '.join(extras)}; usually not needed. If the game asks for it: "
+            f"lgme fix {name} <name in brackets>")
 
 
 def game_kind(exe: Path) -> str:
@@ -424,7 +484,7 @@ def describe(path: Path, root: Path) -> str:
     except ValueError:
         rel = path
     label = "Windows" if game_kind(path) == "windows" else "Linux"
-    return f"{rel}  [{label}]"
+    return f"{rel}  [{label}, {human_size(file_size(path))}]"
 
 
 def resolve_requested_exe(root: Path, requested: str) -> Path:
@@ -1040,6 +1100,7 @@ DLL_FIXES = {
 }
 COMMON_FIXES = [
     ("vcrun2022", "Microsoft Visual C++ 2015-2022 runtime (most common)"),
+    ("d3dx11_43", "DirectX 11 extras"),
     ("d3dx9", "DirectX 9 extras (older games)"),
     ("d3dcompiler_47", "DirectX shader compiler"),
     ("xact", "XAudio sound (older games with no sound)"),
@@ -1056,7 +1117,9 @@ def analyze_log(text: str, name: str) -> list[str]:
             dlls.append(dll.lower())
     if dlls:
         verbs = sorted({DLL_FIXES[d.rsplit(".", 1)[0]] for d in dlls if d.rsplit(".", 1)[0] in DLL_FIXES}
-                       | {"d3dx9" for d in dlls if d.startswith("d3dx9")})
+                       | {"d3dx9" for d in dlls if d.startswith("d3dx9")}
+                       | {"d3dx10_43" for d in dlls if d.startswith("d3dx10")}
+                       | {"d3dx11_43" for d in dlls if d.startswith("d3dx11")})
         line = f"The game is missing Windows files: {', '.join(dlls[:5])}."
         if verbs:
             line += f" Fix: lgme fix {name} {' '.join(verbs)}"
@@ -1436,6 +1499,7 @@ def add_archive(archive: Path, args: argparse.Namespace, downloaded: bool = Fals
         if entry["kind"] == "windows":
             prefix, _ = new_prefix_path(name)
             entry.update(prefix=str(prefix), managed_prefix=True)
+            note_redist(target, entry, name)
     if args.runner and args.runner != "auto":
         entry["runner"] = args.runner
     register_game(name, entry)
@@ -1472,6 +1536,7 @@ def add_folder(folder: Path, args: argparse.Namespace, chosen_exe: Path | None =
             else:
                 prefix, _ = new_prefix_path(name)
                 entry.update(prefix=str(prefix), managed_prefix=True)
+        note_redist(folder, entry, name)
     if getattr(args, "runner", None) and args.runner != "auto":
         entry["runner"] = args.runner
     register_game(name, entry)
@@ -1676,6 +1741,29 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise UserError(f"The game's program file is missing: {exe}",
                         "Was the game folder moved, renamed or deleted? If you moved it, point LGME at "
                         f"the new place: lgme set {name} --exe \"/new/path/to/{exe.name}\"")
+    pending = game.get("pending_fixes")
+    if pending and game.get("kind") != "native":
+        if confirm(f"First launch: install the Windows parts this game needs ({', '.join(pending)})? "
+                   "Takes a few minutes, only once.", default=True):
+            if not is_interactive():
+                notify(f"Setting up {name}", "Installing Windows components; the game starts afterwards.")
+            try:
+                install_components(name, game, pending)
+            except UserError as exc:
+                warn(exc.message)
+                if exc.hint:
+                    tip(exc.hint)
+                tip(f"Starting the game anyway. Retry later with: lgme fix {name} {' '.join(pending)}")
+            else:
+                good("Windows parts installed.")
+                registry = read_registry()
+                registry.get(name, {}).pop("pending_fixes", None)
+                write_registry(registry)
+        else:
+            registry = read_registry()
+            registry.get(name, {}).pop("pending_fixes", None)
+            write_registry(registry)
+            tip(f"Skipped. If the game won't start, run: lgme fix {name} {' '.join(pending)}")
     command, env, label, wait = build_launch(name, game, exe, args.game_args, args.proton, args.wine)
     log_path = logs_dir() / f"{name}.log"
     say(f"Starting {bold(game.get('title') or name)} with {label}…")
@@ -2048,6 +2136,15 @@ def cmd_fix(args: argparse.Namespace) -> None:
                             "Common ones: " + ", ".join(v for v, _ in COMMON_FIXES))
         index = pick("Which Windows component does the game need?", [f"{v}: {d}" for v, d in COMMON_FIXES])
         verbs = [COMMON_FIXES[index][0]]
+    install_components(name, game, verbs)
+    registry = read_registry()
+    if name in registry and registry[name].pop("pending_fixes", None) is not None:
+        write_registry(registry)
+    good("Done. Try the game again: lgme " + name)
+
+
+def install_components(name: str, game: dict[str, Any], verbs: list[str]) -> None:
+    """Install Windows components into a game's prefix with winetricks."""
     if not shutil.which("winetricks"):
         raise UserError("This needs 'winetricks', which isn't installed.", "Install it with: lgme setup")
     runner, proton = resolve_runner(name, game)
@@ -2055,8 +2152,16 @@ def cmd_fix(args: argparse.Namespace) -> None:
     env = os.environ.copy()
     if runner == "proton":
         if prefix_kind(prefix) != "proton":
-            raise UserError("Start the game once first, so its Windows environment gets created.",
-                            f"Run: lgme run {name}   then try this again.")
+            say("Preparing the game's Windows environment first…")
+            command, penv, _, wait = build_launch(name, game, Path("wineboot"), ["-u"])
+            command[1] = "runinprefix"
+            subprocess.run(command, env=penv, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if wait:
+                subprocess.run(wait, env=penv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if prefix_kind(prefix) != "proton":
+                raise UserError("Couldn't prepare the game's Windows environment.",
+                                f"Start the game once (lgme {name}), then run: lgme fix {name} {' '.join(verbs)}")
         bins = proton_wine_bins(proton) if proton else None
         if bins is None:
             raise UserError("Couldn't find Wine inside this Proton version.",
@@ -2071,7 +2176,6 @@ def cmd_fix(args: argparse.Namespace) -> None:
         raise UserError("winetricks reported a problem.",
                         "Scroll up for its message. Component names must match winetricks names "
                         "(see: winetricks list-all).")
-    good("Done. Try the game again: lgme run " + name)
 
 
 # --------------------------------------------------------------------------

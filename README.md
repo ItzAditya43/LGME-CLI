@@ -87,9 +87,10 @@ lgme add "https://example.com/mygame.zip"   # direct link to an archive you trus
 What happens:
 
 1. LGME suggests a short name like `my-game`. You'll type it to play.
-2. It looks for the program that starts the game. If there are several candidates, it lists them and recommends one. It skips things like `UnityCrashHandler`, `vcredist` and `_CommonRedist`.
-3. If the folder already has a **prefix** (for example `prefix/pfx`, from an earlier Proton setup), LGME offers to reuse it, so you keep your saves and settings.
-4. It offers to add the game to your **app menu** and to start it right away.
+2. It looks for the program that starts the game. If there are several candidates, it lists them with their sizes and recommends one. When the same program appears twice, such as a small Steam stub and the real game, the bigger one wins. It skips things like `UnityCrashHandler`, `vcredist` and `_CommonRedist`.
+3. If the game ships Windows installers for extra parts (a `_CommonRedist` or `Redist` folder with Visual C++ or DirectX), LGME notes them and installs the matching components the first time you play. This happens once and takes a few minutes.
+4. If the folder already has a **prefix** (for example `prefix/pfx`, from an earlier Proton setup), LGME offers to reuse it, so you keep your saves and settings.
+5. It offers to add the game to your **app menu** and to start it right away.
 
 Handy options: `--name`, `--exe "path/inside/folder/Game.exe"`, `--prefix /path/to/prefix`, `--runner proton|wine`, and `-y` (accept the safe default answer to every question).
 

@@ -678,3 +678,82 @@ def test_archive_with_only_an_installer_runs_it(home, tmp_path, monkeypatch):
     game = gz.read_registry()["cool-game-setup"]
     assert calls == ["setup_cool_game.exe"]
     assert game["exe"].endswith("Cool.exe") and game["managed_files"] and game["kind"] == "windows"
+
+
+# ---------------------------------------------------------------- Phantom Blade Zero report
+
+
+def _pbz_layout(root: Path) -> None:
+    files = {
+        "Phantom Blade Zero/steam/PBZ.exe": 425 * 1024,           # tiny Steam stub, shallower
+        "Phantom Blade Zero/platform/steam/PBZ.exe": 5 * 1024 ** 2,  # the real game (476 MB in reality)
+        "_CommonRedist/VisualCppRedist_AIO_x86_x64.exe": 1000,
+        "_CommonRedist/dxwebsetup.exe": 1000,
+        "_CommonRedist/dotNetFx40_Full_setup.exe": 1000,
+        "_CommonRedist/oalinst.exe": 1000,
+    }
+    for rel, size in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        with (root / rel).open("wb") as fh:
+            fh.truncate(size)
+
+
+def test_real_game_beats_small_stub_with_same_name(tmp_path):
+    root = tmp_path / "Phantom Blade Zero"
+    _pbz_layout(root)
+    first = gz.find_launchables(root)[0]
+    assert first.relative_to(root).as_posix() == "Phantom Blade Zero/platform/steam/PBZ.exe"
+    assert "MB]" in gz.describe(first, root)
+
+
+def test_bundled_redist_detected(tmp_path):
+    root = tmp_path / "Phantom Blade Zero"
+    _pbz_layout(root)
+    verbs, extras = gz.detect_redist(root)
+    assert verbs == ["vcrun2022", "d3dx9", "d3dx11_43"]
+    assert any("dotnet" in e for e in extras) and any("openal" in e for e in extras)
+
+
+def test_year_specific_vcredist(tmp_path):
+    (tmp_path / "Redist").mkdir()
+    (tmp_path / "Redist/vcredist_2010_x86.exe").write_bytes(b"MZ")
+    assert gz.detect_redist(tmp_path)[0] == ["vcrun2010"]
+
+
+def test_first_launch_installs_bundled_parts_once(home, tmp_path, monkeypatch):
+    root = tmp_path / "Phantom Blade Zero"
+    _pbz_layout(root)
+    monkeypatch.setattr(gz, "ASSUME_YES", True)
+    gz.cmd_add(args(source=str(root), name="pb0"))
+    game = gz.read_registry()["pb0"]
+    assert game["exe"].endswith("platform/steam/PBZ.exe")
+    assert game["pending_fixes"] == ["vcrun2022", "d3dx9", "d3dx11_43"]
+    installed, launched = [], []
+    monkeypatch.setattr(gz, "install_components", lambda n, g, v: installed.append(list(v)))
+    monkeypatch.setattr(gz, "build_launch", lambda *a, **k: (["true"], dict(os.environ), "test", None))
+    monkeypatch.setattr(gz, "run_logged", lambda *a, **k: launched.append(1) or (0, 60))
+    for _ in range(2):
+        gz.cmd_run(gz.Args(name="pb0", proton=None, wine=False, verbose=False, game_args=[]))
+    assert installed == [["vcrun2022", "d3dx9", "d3dx11_43"]] and len(launched) == 2
+    assert "pending_fixes" not in gz.read_registry()["pb0"]
+
+
+def test_failed_component_install_still_starts_game(home, tmp_path, monkeypatch, capsys):
+    gz.write_registry({"g": {"kind": "windows", "exe": str(tmp_path / "G.exe"), "root": str(tmp_path),
+                             "pending_fixes": ["vcrun2022"]}})
+    (tmp_path / "G.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(gz, "ASSUME_YES", True)
+
+    def boom(*a):
+        raise gz.UserError("This needs 'winetricks', which isn't installed.")
+    monkeypatch.setattr(gz, "install_components", boom)
+    monkeypatch.setattr(gz, "build_launch", lambda *a, **k: (["true"], dict(os.environ), "test", None))
+    monkeypatch.setattr(gz, "run_logged", lambda *a, **k: (0, 60))
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert "Starting the game anyway" in capsys.readouterr().out
+    assert gz.read_registry()["g"]["pending_fixes"] == ["vcrun2022"]  # kept for next time
+
+
+def test_d3dx11_hint():
+    hints = gz.analyze_log("err:module:import_dll Library d3dx11_43.dll (needed by PBZ.exe) not found", "pb0")
+    assert any("lgme fix pb0 d3dx11_43" in h for h in hints)
