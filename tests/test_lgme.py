@@ -912,3 +912,51 @@ def test_anti_cheat_is_flagged_when_adding(home, tmp_path, capsys):
     gz.cmd_add(args(source=str(root)))
     assert "EasyAntiCheat" in capsys.readouterr().out
     assert gz.read_registry()["online-game"]["exe"].endswith("Game.exe")
+
+
+# ---------------------------------------------------------------- ProtonDB links
+
+
+def test_search_titles_are_cleaned():
+    assert gz.search_title("Phantom-Blade-0-SteamRIP.com") == "Phantom Blade 0"
+    assert gz.search_title("Cool_Game.v1.2.3-Repack") == "Cool Game"
+    assert gz.search_title("Stardew Valley") == "Stardew Valley"
+
+
+def test_protondb_links(tmp_path):
+    assert gz.protondb_url("sdv", {"kind": "steam", "appid": "413150"}) == "https://www.protondb.com/app/413150"
+    (tmp_path / "Bin").mkdir()
+    (tmp_path / "Bin/steam_appid.txt").write_text("1234560\n")
+    game = {"kind": "windows", "root": str(tmp_path), "title": "x"}
+    assert gz.protondb_url("g", game) == "https://www.protondb.com/app/1234560"
+    (tmp_path / "Bin/steam_appid.txt").write_text("480")  # Valve's test app: ignored
+    assert gz.protondb_url("g", {"kind": "windows", "root": str(tmp_path), "title": "Phantom-Blade-0-SteamRIP.com"}) \
+        == "https://www.protondb.com/search?q=Phantom%20Blade%200"
+
+
+def test_protondb_command(home, tmp_path, capsys, monkeypatch):
+    opened = []
+    monkeypatch.setattr(gz, "open_in_browser", lambda url: opened.append(url) or True)
+    gz.write_registry({"sdv": {"kind": "steam", "appid": "413150"}})
+    assert gz.main(["protondb", "sdv"]) == 0
+    assert opened == ["https://www.protondb.com/app/413150"]
+    assert gz.main(["protondb", "sdv", "--no-open"]) == 0 and len(opened) == 1
+    assert "protondb" in gz.RESERVED_NAMES
+
+
+def test_failed_game_points_to_protondb(home, tmp_path, capsys, monkeypatch):
+    exe = make_pe(tmp_path / "Game.exe", ["kernel32.dll"])
+    gz.write_registry({"g": {"kind": "windows", "exe": str(exe), "root": str(tmp_path),
+                             "needs_checked": str(exe), "title": "Cool Game"}})
+    (tmp_path / "x.log").write_text("")
+    monkeypatch.setattr(gz, "launch_once", lambda *a: (1, 2, tmp_path / "x.log"))
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert "https://www.protondb.com/search?q=Cool%20Game" in capsys.readouterr().out
+
+
+def test_working_game_shows_no_link(home, tmp_path, capsys, monkeypatch):
+    exe = make_pe(tmp_path / "Game.exe", ["kernel32.dll"])
+    gz.write_registry({"g": {"kind": "windows", "exe": str(exe), "root": str(tmp_path), "needs_checked": str(exe)}})
+    monkeypatch.setattr(gz, "launch_once", lambda *a: (0, 900, tmp_path / "x.log"))
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert "protondb" not in capsys.readouterr().out

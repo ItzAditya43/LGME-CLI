@@ -136,11 +136,12 @@ lgme set my-game --runner wine     # try Wine instead of Proton (or: proton, aut
 lgme set my-game --proton GE-Proton11-3   # use a specific Proton version (or: auto)
 lgme set my-game --new-prefix      # fresh Windows environment; the old one is KEPT
 lgme set my-game --env DXVK_HUD=fps --args "-windowed"
+lgme protondb my-game              # open the game's ProtonDB page: what works for other players
 lgme info my-game                  # where everything is
 lgme doctor                        # check your computer again
 ```
 
-Also check the game on [protondb.com](https://www.protondb.com). Other players post the settings that worked for them.
+When a game won't run, LGME links its [ProtonDB](https://www.protondb.com) page, where other players post whether it works on Linux and which settings helped. It offers to open the page for you. If the game folder contains its Steam ID, the link goes straight to the right page; otherwise it's a search for the game's name.
 
 **Common situations**
 

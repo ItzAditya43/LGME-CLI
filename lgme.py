@@ -306,7 +306,7 @@ def find_game(registry: dict[str, Any], query: str) -> str:
 # Names a game can't have, because `lgme NAME` would run the command instead.
 RESERVED_NAMES = {"add", "install", "import", "steam", "list", "ls", "run", "play", "start", "info", "logs",
                   "fix", "set", "rename", "remove", "uninstall", "rm", "command", "shortcut", "doctor",
-                  "check", "setup", "settings", "update", "help", "menu", "lgme"}
+                  "check", "setup", "settings", "update", "help", "menu", "lgme", "protondb"}
 
 
 def unique_name(registry: dict[str, Any], base: str) -> str:
@@ -563,7 +563,8 @@ def note_redist(root: Path, entry: dict[str, Any], name: str) -> None:
     anti_cheat = detect_anti_cheat(root)
     if anti_cheat:
         warn(f"This game uses {anti_cheat}. Some anti-cheat blocks Linux unless the developer enabled it, "
-             "so it may refuse to start. Check the game on protondb.com.")
+             "so it may refuse to start.")
+        tip(f"Check before you play: {protondb_url(name, entry | {'root': str(root)})}")
     if verbs:
         entry["pending_fixes"] = verbs
         say(f"This game needs extra Windows parts: {', '.join(verbs)}.")
@@ -1236,8 +1237,7 @@ def analyze_log(text: str, name: str) -> list[str]:
                  r"No Vulkan|vulkan.*not (supported|available)", text, re.I):
         hints.append("Your graphics driver's Vulkan support seems missing. Run: lgme doctor")
     if re.search(r"easyanticheat|battleye", text, re.I):
-        hints.append("This game uses anti-cheat, which often blocks Linux unless the developer enabled it. "
-                     "Check the game on protondb.com.")
+        hints.append("This game uses anti-cheat, which often blocks Linux unless the developer enabled it.")
     if re.search(r"could not load kernel32\.dll|wine client error|is not owned by you|"
                  r"wineserver: .*version mismatch", text, re.I):
         hints.append(f"The game's Windows environment (prefix) looks broken. Try a fresh one: "
@@ -1253,6 +1253,71 @@ def analyze_log(text: str, name: str) -> list[str]:
         hints.append("Linux blocked access to a file. Make sure the game folder is yours and not on a "
                      "read-only drive (NTFS drives can cause this).")
     return hints
+
+
+# ---- ProtonDB: other players' reports for (almost) every game
+
+
+def find_steam_appid(root: Path) -> str | None:
+    """A game's Steam App ID, if its folder has a steam_appid.txt (common for Steam game files)."""
+    if not root.is_dir():
+        return None
+    for path, depth in _walk(root):
+        if depth <= 5 and path.name.lower() == "steam_appid.txt":
+            try:
+                text = path.read_text(errors="replace")[:64].strip()
+            except OSError:
+                continue
+            if text.isdigit() and text != "480":  # 480 = Valve's test app, not the game
+                return text
+    return None
+
+
+def search_title(text: str) -> str:
+    """'Phantom-Blade-0-SteamRIP.com' -> 'Phantom Blade 0' (good enough to search for)."""
+    text = re.sub(r"(?<![A-Za-z])[vV]\d+(?:[._]\d+)*", " ", text)      # version numbers like v1.2.3
+    text = re.sub(r"\.(?:com|net|org)\b", " ", text, flags=re.I)       # site names left in folder names
+    junk = re.compile(r"^(?:\w*rip|repack|portable|multi\d*|x64|x86|win64|gog|setup|www|build\d*)$", re.I)
+    words = [w for w in re.split(r"[\s._\-]+", text) if w and not junk.match(w)]
+    return " ".join(words)
+
+
+def protondb_url(name: str, game: dict[str, Any]) -> str:
+    from urllib.parse import quote
+    appid = game.get("appid")
+    if not appid and game.get("kind") != "native":
+        appid = find_steam_appid(Path(game.get("root") or Path(game.get("exe", "")).parent))
+    if appid:
+        return f"https://www.protondb.com/app/{appid}"
+    title = search_title(game.get("title") or name) or name
+    return f"https://www.protondb.com/search?q={quote(title)}"
+
+
+def open_in_browser(url: str) -> bool:
+    opener = shutil.which("xdg-open")
+    if not opener:
+        return False
+    subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
+def offer_protondb(name: str, game: dict[str, Any], ask_to_open: bool = True) -> None:
+    url = protondb_url(name, game)
+    tip(f"See what works for other players (settings, fixes, whether it runs at all): {url}")
+    if ask_to_open and is_interactive() and not ASSUME_YES and shutil.which("xdg-open") \
+            and confirm("Open that page in your browser?", default=False):
+        open_in_browser(url)
+
+
+def cmd_protondb(args: Args) -> None:
+    registry = read_registry()
+    name = find_game(registry, args.name)
+    url = protondb_url(name, registry[name])
+    say(f"ProtonDB page for {name}: {bold(url)}")
+    say("Players report there whether a game runs on Linux, and which Proton version or settings helped.")
+    if not args.no_open and open_in_browser(url):
+        good("Opened it in your browser.")
 
 
 def notify(summary: str, body: str) -> None:
@@ -1906,10 +1971,10 @@ def cmd_run(args: argparse.Namespace) -> None:
                 continue
         break
     if not hints:
-        tip(f"See what happened: lgme logs {name}")
-        tip("Check your setup: lgme doctor    •    Look up the game on protondb.com for fixes")
+        tip(f"See what happened: lgme logs {name}    •    Check your setup: lgme doctor")
+    offer_protondb(name, game)
     if not sys.stdout.isatty():
-        notify(f"{name} stopped", hints[0] if hints else f"See: lgme logs {name}")
+        notify(f"{name} stopped", hints[0] if hints else f"Fixes from other players: {protondb_url(name, game)}")
 
 
 def update_game(name: str, **changes: Any) -> dict[str, Any]:
@@ -1969,6 +2034,8 @@ def cmd_logs(args: argparse.Namespace) -> None:
         say(bold("What this might mean:"))
         for hint in hints:
             tip(hint)
+    say("")
+    offer_protondb(name, registry[name], ask_to_open=False)
 
 
 def cmd_set(args: argparse.Namespace) -> None:
@@ -2715,6 +2782,7 @@ def cmd_menu(_: argparse.Namespace) -> None:
                 if name:
                     if (logs_dir() / f"{name}.log").exists():
                         cmd_logs(Args(name=name, lines=15))
+                    offer_protondb(name, read_registry()[name])
                     if read_registry()[name].get("kind") not in ("steam", "native") and confirm(
                             "Install a missing Windows component for it?", default=True):
                         cmd_fix(Args(name=name, components=[]))
@@ -2763,6 +2831,7 @@ Just type  lgme  for a guided menu. Or use these commands:
     lgme set NAME --pick-exe    choose a different program to start
     lgme set NAME --runner wine use Wine instead of Proton (or proton/auto)
     lgme set NAME --new-prefix  fresh Windows environment (old one is kept)
+    lgme protondb NAME          what works for other players (opens ProtonDB)
     lgme info NAME              where everything is
 
   Tidying up
@@ -2867,6 +2936,10 @@ def build_parser() -> argparse.ArgumentParser:
     gc = cmd("command", cmd_command, "Start a game by typing just its name in a terminal")
     gc.add_argument("name")
     gc.add_argument("--remove", action="store_true")
+
+    pdb = cmd("protondb", cmd_protondb, "Open the game's ProtonDB page (what works for other players)")
+    pdb.add_argument("name")
+    pdb.add_argument("--no-open", action="store_true", help="only print the link")
 
     sc = cmd("shortcut", cmd_shortcut, "Add a game to your app menu")
     sc.add_argument("name")

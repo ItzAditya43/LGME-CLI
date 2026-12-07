@@ -617,13 +617,14 @@ Running the installer with Proton (GE-Proton11-6)…
           <thead><tr><th>What you see</th><th>Try this</th><th>Why</th></tr></thead>
           <tbody>
             <tr><td>"The game is missing Windows files: msvcp140.dll"</td><td class="cmd">lgme fix cool-game vcrun2022</td><td>Installs the Microsoft runtime the game expects, using winetricks.</td></tr>
-            <tr><td>Game closes instantly, no hint</td><td class="cmd">lgme logs cool-game</td><td>Shows the last messages and what they might mean. Also check protondb.com.</td></tr>
+            <tr><td>Game closes instantly, no hint</td><td class="cmd">lgme logs cool-game</td><td>Shows the last messages and what they might mean.</td></tr>
+            <tr><td>Still won't run</td><td class="cmd">lgme protondb cool-game</td><td>Opens the game's ProtonDB page, where other players share what works on Linux.</td></tr>
             <tr><td>LGME started the wrong program</td><td class="cmd">lgme set cool-game --pick-exe</td><td>Choose again from the list.</td></tr>
             <tr><td>Works badly with Proton</td><td class="cmd">lgme set cool-game --runner wine</td><td>Some older games prefer plain Wine. Use <code>--runner auto</code> to switch back.</td></tr>
             <tr><td>"prefix looks broken"</td><td class="cmd">lgme set cool-game --new-prefix</td><td>Starts a fresh Windows environment. The old one is kept, so saves aren't lost.</td></tr>
             <tr><td>"Vulkan support seems missing"</td><td class="cmd">lgme doctor</td><td>Your graphics driver needs Vulkan. The check says which driver to install.</td></tr>
             <tr><td>"That link opens a web page, not a file"</td><td class="cmd">lgme add ~/Downloads/file.zip</td><td>Download it in your browser first, then add the file.</td></tr>
-            <tr><td>Game uses EasyAntiCheat / BattlEye</td><td>Check protondb.com</td><td>Anti-cheat often blocks Linux unless the developer turned support on.</td></tr>
+            <tr><td>Game uses EasyAntiCheat / BattlEye</td><td class="cmd">lgme protondb cool-game</td><td>Anti-cheat often blocks Linux unless the developer turned support on.</td></tr>
           </tbody>
         </table>
       </div>
@@ -693,6 +694,7 @@ Running the installer with Proton (GE-Proton11-6)…
             <tr><td class="cmd">lgme logs &lt;game&gt;</td><td>Last messages from the game, with tips</td></tr>
             <tr><td class="cmd">lgme fix &lt;game&gt; [components]</td><td>Install Windows components with winetricks</td></tr>
             <tr><td class="cmd">lgme set &lt;game&gt; …</td><td>Change program, runner, Proton version, prefix, options</td></tr>
+            <tr><td class="cmd">lgme protondb &lt;game&gt;</td><td>Open the game's ProtonDB page: what works for other players</td></tr>
             <tr><td class="cmd">lgme info &lt;game&gt;</td><td>Where everything is for that game</td></tr>
             <tr class="grp"><td colspan="2">Tidying up</td></tr>
             <tr><td class="cmd">lgme rename &lt;old&gt; &lt;new&gt;</td><td>Rename a game</td></tr>
