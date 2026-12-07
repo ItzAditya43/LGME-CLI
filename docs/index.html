@@ -364,7 +364,7 @@
         <article class="card s4 rv">
           <div class="ico"><svg><use href="#i-box"/></svg></div>
           <h3>One command adds any game</h3>
-          <p>Point it at a ZIP, 7z, RAR or TAR archive (split ones too), a folder you've already unpacked, a <code>setup.exe</code> installer, or a direct download link you trust. LGME unpacks it, finds the program that starts the game, and asks you only when it's unsure.</p>
+          <p>Point it at a ZIP, 7z, RAR or TAR archive (split ones too), a folder you've already unpacked, a <code>setup.exe</code> installer, or a direct download link you trust. LGME unpacks it, finds the program that starts the game, and works out which Windows parts (Visual C++, DirectX) it needs. It asks you only when it's unsure.</p>
 <div class="term"><span class="df">$</span> <span class="bd">lgme add ~/Downloads/Cool-Game.7z</span>
 <span class="ok">✓</span> Unpacked the archive
 <span class="ok">✓</span> Added 'cool-game'.
@@ -387,8 +387,8 @@
         </article>
         <article class="card s2 rv">
           <div class="ico rose"><svg><use href="#i-bulb"/></svg></div>
-          <h3>Explains crashes</h3>
-          <p>If a game closes early, LGME reads its log and tells you the likely cause, such as a missing DLL or graphics driver, and the command that fixes it.</p>
+          <h3>Fixes crashes with you</h3>
+          <p>If a game closes early, LGME reads its log. Then it offers to install the missing Windows parts, or to try the right program, and starts the game again.</p>
         </article>
         <article class="card s3 rv">
           <div class="ico"><svg><use href="#i-layers"/></svg></div>

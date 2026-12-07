@@ -463,11 +463,110 @@ def detect_redist(root: Path) -> tuple[list[str], list[str]]:
     return verbs, extras
 
 
+def pe_imports(path: Path) -> set[str]:
+    """DLL names a Windows program says it needs (its import tables), read from the file header.
+
+    Only small parts of the file are read, so this is quick even for huge game files.
+    Returns an empty set for anything that isn't a valid Windows program.
+    """
+    import struct
+    names: set[str] = set()
+    try:
+        with path.open("rb") as fh:
+            def read(offset: int, size: int) -> bytes:
+                fh.seek(offset)
+                return fh.read(size)
+
+            if read(0, 2) != b"MZ":
+                return names
+            pe = struct.unpack("<I", read(0x3C, 4))[0]
+            if read(pe, 4) != b"PE\0\0":
+                return names
+            sections_count, = struct.unpack("<H", read(pe + 6, 2))
+            opt_size, = struct.unpack("<H", read(pe + 20, 2))
+            opt = pe + 24
+            magic, = struct.unpack("<H", read(opt, 2))
+            dirs = opt + (112 if magic == 0x20B else 96)
+            sections = []
+            for i in range(min(sections_count, 96)):
+                raw = read(opt + opt_size + 40 * i, 40)
+                vsize, vaddr, rsize, rptr = struct.unpack("<IIII", raw[8:24])
+                sections.append((vaddr, max(vsize, rsize), rptr))
+
+            def offset_of(rva: int) -> int | None:
+                for vaddr, size, rptr in sections:
+                    if vaddr <= rva < vaddr + size:
+                        return rva - vaddr + rptr
+                return None
+
+            def cstring(rva: int) -> str:
+                off = offset_of(rva)
+                return read(off, 256).split(b"\0", 1)[0].decode("ascii", "replace").lower() if off else ""
+
+            for index, entry_size, name_field in ((1, 20, 12), (13, 32, 4)):  # normal + delay-load imports
+                rva, _ = struct.unpack("<II", read(dirs + 8 * index, 8))
+                off = offset_of(rva) if rva else None
+                for i in range(512 if off is not None else 0):
+                    entry = read(off + entry_size * i, entry_size)
+                    if len(entry) < entry_size or not any(entry):
+                        break
+                    name_rva, = struct.unpack("<I", entry[name_field:name_field + 4])
+                    if name_rva and (name := cstring(name_rva)):
+                        names.add(name)
+    except (OSError, struct.error, ValueError):
+        return set()
+    return names
+
+
+def components_for_dlls(dlls: Iterable[str]) -> list[str]:
+    """Map DLL names (e.g. 'msvcp140.dll') to the winetricks components that provide them."""
+    verbs: list[str] = []
+    for dll in dlls:
+        base = dll.lower().rsplit(".", 1)[0]
+        verb = (DLL_FIXES.get(base) or ("d3dx9" if base.startswith("d3dx9") else None)
+                or ("d3dx10_43" if base.startswith("d3dx10") else None)
+                or ("d3dx11_43" if base.startswith("d3dx11") else None))
+        if verb and verb not in verbs and verb not in NOT_AUTO_INSTALLED:
+            verbs.append(verb)
+    return verbs
+
+
+def needed_components(exe: Path, root: Path) -> list[str]:
+    """Windows components the game's program (and the DLLs next to it) need but don't ship."""
+    files = [p for p, _ in _walk(root) if p.suffix.lower() in (".dll", ".exe")][:3000] if root.is_dir() else []
+    shipped = {p.name.lower() for p in files if p.suffix.lower() == ".dll"}
+    imports: set[str] = set(pe_imports(exe))
+    for path in files + sorted(exe.parent.glob("*.dll"))[:300]:
+        imports |= pe_imports(path)
+    return components_for_dlls(d for d in imports if d not in shipped)
+
+
+ANTI_CHEAT = re.compile(r"easyanticheat|battleye|beservice|^bedaisy|vanguard|^xigncode|nprotect|gameguard", re.I)
+
+
+def detect_anti_cheat(root: Path) -> str | None:
+    for path, depth in _walk(root):
+        if depth <= 5 and (ANTI_CHEAT.search(path.name) or any(ANTI_CHEAT.search(p) for p in path.parent.parts[-2:])):
+            for label in ("EasyAntiCheat", "BattlEye", "Vanguard", "XIGNCODE", "nProtect GameGuard"):
+                if label.lower().replace(" ", "")[:6] in str(path).lower().replace(" ", ""):
+                    return label
+            return "anti-cheat"
+    return None
+
+
 def note_redist(root: Path, entry: dict[str, Any], name: str) -> None:
     verbs, extras = detect_redist(root)
+    exe = Path(entry.get("exe", ""))
+    for verb in needed_components(exe, root) if exe.is_file() else []:
+        if verb not in verbs:
+            verbs.append(verb)
+    anti_cheat = detect_anti_cheat(root)
+    if anti_cheat:
+        warn(f"This game uses {anti_cheat}. Some anti-cheat blocks Linux unless the developer enabled it, "
+             "so it may refuse to start. Check the game on protondb.com.")
     if verbs:
         entry["pending_fixes"] = verbs
-        say(f"This game comes with extra Windows parts it needs: {', '.join(verbs)}.")
+        say(f"This game needs extra Windows parts: {', '.join(verbs)}.")
         tip("LGME will set them up the first time you play (once, takes a few minutes).")
     if extras:
         tip(f"It also includes {', '.join(extras)}; usually not needed. If the game asks for it: "
@@ -1093,11 +1192,15 @@ DLL_FIXES = {
     "msvcp140": "vcrun2022", "vcruntime140": "vcrun2022", "vcruntime140_1": "vcrun2022",
     "msvcp140_1": "vcrun2022", "concrt140": "vcrun2022", "msvcp120": "vcrun2013", "msvcr120": "vcrun2013",
     "msvcp110": "vcrun2012", "msvcr110": "vcrun2012", "msvcp100": "vcrun2010", "msvcr100": "vcrun2010",
-    "msvcp90": "vcrun2008", "msvcr90": "vcrun2008", "d3dcompiler_47": "d3dcompiler_47",
+    "msvcp90": "vcrun2008", "msvcr90": "vcrun2008", "msvcp80": "vcrun2005", "msvcr80": "vcrun2005",
+    "vcomp140": "vcrun2022", "vcomp120": "vcrun2013", "mfc140": "vcrun2022", "mfc140u": "vcrun2022",
+    "d3dcompiler_47": "d3dcompiler_47",
     "d3dcompiler_43": "d3dcompiler_43", "xaudio2_7": "xact", "x3daudio1_7": "xact",
     "xinput1_3": "xinput", "mscoree": "dotnet48", "physxloader": "physx", "msxml3": "msxml3",
     "msxml6": "msxml6", "xna": "xna40",
 }
+# Big, slow components that sometimes break a prefix: suggested, never installed automatically.
+NOT_AUTO_INSTALLED = {"dotnet48", "dotnet40", "xna40"}
 COMMON_FIXES = [
     ("vcrun2022", "Microsoft Visual C++ 2015-2022 runtime (most common)"),
     ("d3dx11_43", "DirectX 11 extras"),
@@ -1109,6 +1212,11 @@ COMMON_FIXES = [
 ]
 
 
+def missing_dll_components(text: str) -> list[str]:
+    """Components to install for 'missing DLL' errors in a game's log (automatic-safe ones only)."""
+    return components_for_dlls(re.findall(r"err:module:import_dll (?:Library|Loading library) ([\w.\-]+)", text, re.I))
+
+
 def analyze_log(text: str, name: str) -> list[str]:
     hints: list[str] = []
     dlls: list[str] = []
@@ -1116,10 +1224,8 @@ def analyze_log(text: str, name: str) -> list[str]:
         if dll.lower() not in dlls:
             dlls.append(dll.lower())
     if dlls:
-        verbs = sorted({DLL_FIXES[d.rsplit(".", 1)[0]] for d in dlls if d.rsplit(".", 1)[0] in DLL_FIXES}
-                       | {"d3dx9" for d in dlls if d.startswith("d3dx9")}
-                       | {"d3dx10_43" for d in dlls if d.startswith("d3dx10")}
-                       | {"d3dx11_43" for d in dlls if d.startswith("d3dx11")})
+        verbs = sorted(set(components_for_dlls(dlls)) | ({"dotnet48"} & set(DLL_FIXES[d.rsplit(".", 1)[0]]
+                       for d in dlls if d.rsplit(".", 1)[0] in DLL_FIXES)))
         line = f"The game is missing Windows files: {', '.join(dlls[:5])}."
         if verbs:
             line += f" Fix: lgme fix {name} {' '.join(verbs)}"
@@ -1741,55 +1847,109 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise UserError(f"The game's program file is missing: {exe}",
                         "Was the game folder moved, renamed or deleted? If you moved it, point LGME at "
                         f"the new place: lgme set {name} --exe \"/new/path/to/{exe.name}\"")
+    if game.get("kind") != "native" and game.get("needs_checked") != str(exe):
+        # One-time check per program (also covers games added with older LGME versions).
+        root = Path(game.get("root") or exe.parent)
+        needed = [v for v in needed_components(exe, root) if v not in game.get("components", [])]
+        pending = list(dict.fromkeys(game.get("pending_fixes", []) + needed))
+        game = update_game(name, needs_checked=str(exe), pending_fixes=pending or None)
     pending = game.get("pending_fixes")
     if pending and game.get("kind") != "native":
         if confirm(f"First launch: install the Windows parts this game needs ({', '.join(pending)})? "
                    "Takes a few minutes, only once.", default=True):
             if not is_interactive():
                 notify(f"Setting up {name}", "Installing Windows components; the game starts afterwards.")
-            try:
-                install_components(name, game, pending)
-            except UserError as exc:
-                warn(exc.message)
-                if exc.hint:
-                    tip(exc.hint)
-                tip(f"Starting the game anyway. Retry later with: lgme fix {name} {' '.join(pending)}")
-            else:
+            if try_install(name, game, pending):
                 good("Windows parts installed.")
-                registry = read_registry()
-                registry.get(name, {}).pop("pending_fixes", None)
-                write_registry(registry)
+            else:
+                tip(f"Starting the game anyway. Retry later with: lgme fix {name} {' '.join(pending)}")
         else:
-            registry = read_registry()
-            registry.get(name, {}).pop("pending_fixes", None)
-            write_registry(registry)
+            update_game(name, pending_fixes=None)
             tip(f"Skipped. If the game won't start, run: lgme fix {name} {' '.join(pending)}")
+        game = read_registry().get(name, game)
+
+    for attempt in range(3):
+        exe = Path(game["exe"])
+        code, seconds, log_path = launch_once(name, game, exe, args)
+        failed = code != 0 or seconds < QUICK_EXIT_SECONDS
+        if not failed:
+            good(f"{name} closed. Played for {duration(seconds)}.")
+            return
+        text = read_log_sample(log_path)
+        hints = analyze_log(text, name)
+        if code == 0 and not hints:
+            say(f"{name} closed after {duration(seconds)}.")
+        else:
+            warn(f"The game stopped after {duration(seconds)}" + (f" (exit code {code})." if code else "."))
+            for hint in hints:
+                tip(hint)
+        if attempt == 2 or not is_interactive():
+            break
+        # 1) The log says which Windows parts are missing: install them and try again.
+        verbs = [v for v in missing_dll_components(text) if v not in game.get("components", [])]
+        if verbs and game.get("kind") != "native" and confirm(
+                f"Install the missing parts ({', '.join(verbs)}) now and try again?", default=True):
+            if try_install(name, game, verbs):
+                game = read_registry().get(name, game)
+                continue
+        # 2) It closed almost immediately: maybe it's the wrong program (a launcher or stub).
+        root = Path(game.get("root") or exe.parent)
+        others = [p for p in find_launchables(root, hint=name) if p.resolve() != exe.resolve()][:5] \
+            if seconds < QUICK_EXIT_SECONDS and root.is_dir() else []
+        if others:
+            choice = pick("It closed almost immediately, so LGME may have started the wrong program. Try another one?",
+                          [describe(p, root) for p in others] + ["No, keep the current one"])
+            if choice < len(others):
+                ensure_executable(others[choice])
+                game = update_game(name, exe=str(others[choice]), kind=game_kind(others[choice]))
+                good(f"Using {describe(others[choice], root)} from now on.")
+                continue
+        break
+    if not hints:
+        tip(f"See what happened: lgme logs {name}")
+        tip("Check your setup: lgme doctor    •    Look up the game on protondb.com for fixes")
+    if not sys.stdout.isatty():
+        notify(f"{name} stopped", hints[0] if hints else f"See: lgme logs {name}")
+
+
+def update_game(name: str, **changes: Any) -> dict[str, Any]:
+    """Change fields of one game in the list (None removes a field) and return the new entry."""
+    registry = read_registry()
+    game = registry.get(name, {})
+    for key, value in changes.items():
+        if value is None:
+            game.pop(key, None)
+        else:
+            game[key] = value
+    registry[name] = game
+    write_registry(registry)
+    return game
+
+
+def try_install(name: str, game: dict[str, Any], verbs: list[str]) -> bool:
+    """Install components; remember them; never raise (the game should still get a chance to start)."""
+    try:
+        install_components(name, game, verbs)
+    except UserError as exc:
+        warn(exc.message)
+        if exc.hint:
+            tip(exc.hint)
+        return False
+    installed = list(dict.fromkeys(read_registry().get(name, {}).get("components", []) + list(verbs)))
+    pending = [v for v in read_registry().get(name, {}).get("pending_fixes", []) if v not in verbs]
+    update_game(name, components=installed, pending_fixes=pending or None)
+    return True
+
+
+def launch_once(name: str, game: dict[str, Any], exe: Path, args: Args) -> tuple[int, float, Path]:
     command, env, label, wait = build_launch(name, game, exe, args.game_args, args.proton, args.wine)
     log_path = logs_dir() / f"{name}.log"
     say(f"Starting {bold(game.get('title') or name)} with {label}…")
     if not args.verbose:
         say(f"(Game messages are saved to {log_path}. Close the game to come back here.)")
     code, seconds = run_logged(command, env, exe.parent, log_path, args.verbose, wait)
-    registry = read_registry()
-    if name in registry:
-        registry[name]["last_played"] = now_iso()
-        write_registry(registry)
-    hints = analyze_log(read_log_sample(log_path), name) if code != 0 or seconds < QUICK_EXIT_SECONDS else []
-    if code == 0 and not hints:
-        if seconds < QUICK_EXIT_SECONDS:
-            say(f"{name} closed after {duration(seconds)}.")
-            tip(f"If the game didn't open at all, see what happened: lgme logs {name}")
-        else:
-            good(f"{name} closed. Played for {duration(seconds)}.")
-        return
-    warn(f"The game stopped after {duration(seconds)}" + (f" (exit code {code})." if code else "."))
-    for hint in hints:
-        tip(hint)
-    if not hints:
-        tip(f"See what happened: lgme logs {name}")
-        tip("Check your setup: lgme doctor    •    Look up the game on protondb.com for fixes")
-    if not sys.stdout.isatty():
-        notify(f"{name} stopped", hints[0] if hints else f"See: lgme logs {name}")
+    update_game(name, last_played=now_iso())
+    return code, seconds, log_path
 
 
 def cmd_logs(args: argparse.Namespace) -> None:
@@ -2137,9 +2297,9 @@ def cmd_fix(args: argparse.Namespace) -> None:
         index = pick("Which Windows component does the game need?", [f"{v}: {d}" for v, d in COMMON_FIXES])
         verbs = [COMMON_FIXES[index][0]]
     install_components(name, game, verbs)
-    registry = read_registry()
-    if name in registry and registry[name].pop("pending_fixes", None) is not None:
-        write_registry(registry)
+    done = read_registry().get(name, {})
+    update_game(name, components=list(dict.fromkeys(done.get("components", []) + verbs)),
+                pending_fixes=[v for v in done.get("pending_fixes", []) if v not in verbs] or None)
     good("Done. Try the game again: lgme " + name)
 
 

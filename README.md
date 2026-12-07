@@ -88,7 +88,7 @@ What happens:
 
 1. LGME suggests a short name like `my-game`. You'll type it to play.
 2. It looks for the program that starts the game. If there are several candidates, it lists them with their sizes and recommends one. When the same program appears twice, such as a small Steam stub and the real game, the bigger one wins. It skips things like `UnityCrashHandler`, `vcredist` and `_CommonRedist`.
-3. If the game ships Windows installers for extra parts (a `_CommonRedist` or `Redist` folder with Visual C++ or DirectX), LGME notes them and installs the matching components the first time you play. This happens once and takes a few minutes.
+3. LGME works out which extra Windows parts the game needs, such as Visual C++ or DirectX. It reads the list of DLLs each game file asks for, and checks any `_CommonRedist`/`Redist` installers the game ships. It installs the missing ones the first time you play. This happens once and takes a few minutes. If the game uses anti-cheat that may block Linux, LGME warns you right away.
 4. If the folder already has a **prefix** (for example `prefix/pfx`, from an earlier Proton setup), LGME offers to reuse it, so you keep your saves and settings.
 5. It offers to add the game to your **app menu** and to start it right away.
 
@@ -119,7 +119,7 @@ On first launch, LGME creates a private Windows environment (a **prefix**) for t
 
 ## 6. When a game won't start
 
-LGME reads the log after a crash and tells you what it found. For example:
+LGME tries to fix it with you. If a game crashes or closes within seconds, LGME reads its log. If Windows parts are missing, it offers to install them and start the game again. If the game closed instantly, LGME may have started a launcher or stub, so it offers the next most likely program and remembers your choice. If it can't fix the problem, it tells you what it found. For example:
 
 ```
 ! The game stopped after 3 seconds (exit code 1).

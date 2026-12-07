@@ -757,3 +757,158 @@ def test_failed_component_install_still_starts_game(home, tmp_path, monkeypatch,
 def test_d3dx11_hint():
     hints = gz.analyze_log("err:module:import_dll Library d3dx11_43.dll (needed by PBZ.exe) not found", "pb0")
     assert any("lgme fix pb0 d3dx11_43" in h for h in hints)
+
+
+# ---------------------------------------------------------------- "should never happen for any game"
+
+
+def make_pe(path: Path, imports: list[str], delay: list[str] = (), pad: int = 0) -> Path:
+    """Write a minimal but valid 64-bit Windows program that declares the given DLL imports."""
+    import struct
+    sect_rva, sect_off = 0x1000, 0x400
+    body = bytearray()
+    names_at = 20 * (len(imports) + 1) + 32 * (len(delay) + 1)
+    strings = bytearray()
+    rvas = []
+    for dll in list(imports) + list(delay):
+        rvas.append(sect_rva + names_at + len(strings))
+        strings += dll.encode() + b"\0"
+    for i, _ in enumerate(imports):
+        body += struct.pack("<IIIII", 0, 0, 0, rvas[i], 0)
+    body += bytes(20)
+    delay_at = len(body)
+    for j, _ in enumerate(delay):
+        body += struct.pack("<IIIIIIII", 1, rvas[len(imports) + j], 0, 0, 0, 0, 0, 0)
+    body += bytes(32)
+    body += strings
+    opt = bytearray(240)
+    opt[0:2] = struct.pack("<H", 0x20B)
+    opt[112 + 8:112 + 16] = struct.pack("<II", sect_rva, 20 * (len(imports) + 1))
+    if delay:
+        opt[112 + 13 * 8:112 + 13 * 8 + 8] = struct.pack("<II", sect_rva + delay_at, 32 * (len(delay) + 1))
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, len(opt), 0x22)
+    section = b".idata\0\0" + struct.pack("<IIII", len(body), sect_rva, len(body), sect_off) + bytes(16)
+    header = bytearray(b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40))
+    header += b"PE\0\0" + coff + opt + section
+    data = bytes(header) + bytes(sect_off - len(header)) + bytes(body) + bytes(pad)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_reads_what_a_windows_program_needs(tmp_path):
+    exe = make_pe(tmp_path / "Game.exe", ["KERNEL32.dll", "MSVCP140.dll"], delay=["d3dx11_43.dll"])
+    assert gz.pe_imports(exe) == {"kernel32.dll", "msvcp140.dll", "d3dx11_43.dll"}
+    (tmp_path / "junk.exe").write_bytes(b"MZ" + bytes(100))
+    assert gz.pe_imports(tmp_path / "junk.exe") == set()
+    assert gz.pe_imports(tmp_path / "missing.exe") == set()
+
+
+def test_needed_components_skip_dlls_the_game_ships(tmp_path):
+    root = tmp_path / "Game"
+    exe = make_pe(root / "Bin/Game.exe", ["kernel32.dll", "msvcp140.dll", "vcruntime140.dll", "xaudio2_7.dll"])
+    make_pe(root / "Bin/engine.dll", ["d3dx9_43.dll", "mscoree.dll"])
+    make_pe(root / "Bin/xaudio2_7.dll", [])  # shipped with the game
+    assert gz.needed_components(exe, root) == ["vcrun2022", "d3dx9"] or \
+        sorted(gz.needed_components(exe, root)) == ["d3dx9", "vcrun2022"]
+    # .NET is never auto-installed (slow, can break a prefix)
+    assert "dotnet48" not in gz.needed_components(exe, root)
+
+
+def test_adding_a_game_without_redist_folder_still_finds_needs(home, tmp_path):
+    root = tmp_path / "Indie Game"
+    make_pe(root / "IndieGame.exe", ["kernel32.dll", "msvcp140.dll", "d3dx11_43.dll"])
+    gz.cmd_add(args(source=str(root)))
+    assert sorted(gz.read_registry()["indie-game"]["pending_fixes"]) == ["d3dx11_43", "vcrun2022"]
+
+
+def test_games_added_earlier_are_checked_on_next_launch(home, tmp_path, monkeypatch):
+    exe = make_pe(tmp_path / "PBZ.exe", ["msvcp140.dll", "d3dx11_43.dll"])
+    gz.write_registry({"pb0": {"kind": "windows", "exe": str(exe), "root": str(tmp_path)}})
+    installed = []
+    monkeypatch.setattr(gz, "ASSUME_YES", True)
+    monkeypatch.setattr(gz, "install_components", lambda n, g, v: installed.append(sorted(v)))
+    monkeypatch.setattr(gz, "launch_once", lambda *a: (0, 120, tmp_path / "none.log"))
+    gz.cmd_run(gz.Args(name="pb0", proton=None, wine=False, verbose=False, game_args=[]))
+    gz.cmd_run(gz.Args(name="pb0", proton=None, wine=False, verbose=False, game_args=[]))
+    assert installed == [["d3dx11_43", "vcrun2022"]]  # once, not every launch
+    game = gz.read_registry()["pb0"]
+    assert sorted(game["components"]) == ["d3dx11_43", "vcrun2022"] and "pending_fixes" not in game
+
+
+def _interactive(monkeypatch, answers):
+    monkeypatch.setattr(gz, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *_: answers.pop(0))
+
+
+def test_crash_with_missing_dll_is_fixed_and_relaunched(home, tmp_path, monkeypatch):
+    exe = make_pe(tmp_path / "Game.exe", ["kernel32.dll"])
+    gz.write_registry({"g": {"kind": "windows", "exe": str(exe), "root": str(tmp_path), "needs_checked": str(exe)}})
+    log = tmp_path / "g.log"
+    runs, installed = [], []
+
+    def fake_launch(name, game, exe, a):
+        runs.append(1)
+        if len(runs) == 1:
+            log.write_text("err:module:import_dll Library MSVCP140.dll (needed by Game.exe) not found\n")
+            return 3, 2, log
+        log.write_text("all good\n")
+        return 0, 300, log
+
+    monkeypatch.setattr(gz, "launch_once", fake_launch)
+    monkeypatch.setattr(gz, "install_components", lambda n, g, v: installed.append(v))
+    _interactive(monkeypatch, ["y"])
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert installed == [["vcrun2022"]] and len(runs) == 2
+    assert gz.read_registry()["g"]["components"] == ["vcrun2022"]
+
+
+def test_instant_exit_offers_the_other_program(home, tmp_path, monkeypatch):
+    root = tmp_path / "Phantom Blade Zero"
+    stub = make_pe(root / "steam/PBZ.exe", ["kernel32.dll"])
+    real = make_pe(root / "platform/steam/PBZ.exe", ["kernel32.dll"], pad=200000)
+    gz.write_registry({"pb0": {"kind": "windows", "exe": str(stub), "root": str(root), "needs_checked": str(stub)}})
+    used = []
+
+    def fake_launch(name, game, exe, a):
+        used.append(exe)
+        (tmp_path / "l.log").write_text("")
+        return (0, 1, tmp_path / "l.log") if exe == stub else (0, 600, tmp_path / "l.log")
+
+    monkeypatch.setattr(gz, "launch_once", fake_launch)
+    _interactive(monkeypatch, ["1"])
+    gz.cmd_run(gz.Args(name="pb0", proton=None, wine=False, verbose=False, game_args=[]))
+    assert used == [stub, real]
+    assert gz.read_registry()["pb0"]["exe"] == str(real)  # remembered for next time
+
+
+def test_retries_are_limited(home, tmp_path, monkeypatch):
+    exe = make_pe(tmp_path / "Game.exe", ["kernel32.dll"])
+    gz.write_registry({"g": {"kind": "windows", "exe": str(exe), "root": str(tmp_path), "needs_checked": str(exe)}})
+    runs = []
+    monkeypatch.setattr(gz, "launch_once", lambda *a: runs.append(1) or (1, 1, tmp_path / "x.log"))
+    (tmp_path / "x.log").write_text("err:module:import_dll Library d3dx9_43.dll not found\n")
+    monkeypatch.setattr(gz, "install_components", lambda *a: None)
+    _interactive(monkeypatch, ["y"] * 10)
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert len(runs) <= 3
+
+
+def test_no_prompts_without_a_terminal(home, tmp_path, monkeypatch):
+    exe = make_pe(tmp_path / "Game.exe", ["kernel32.dll"])
+    gz.write_registry({"g": {"kind": "windows", "exe": str(exe), "root": str(tmp_path), "needs_checked": str(exe)}})
+    runs = []
+    monkeypatch.setattr(gz, "launch_once", lambda *a: runs.append(1) or (1, 1, tmp_path / "x.log"))
+    (tmp_path / "x.log").write_text("")
+    gz.cmd_run(gz.Args(name="g", proton=None, wine=False, verbose=False, game_args=[]))
+    assert runs == [1]
+
+
+def test_anti_cheat_is_flagged_when_adding(home, tmp_path, capsys):
+    root = tmp_path / "Online Game"
+    make_pe(root / "Game.exe", ["kernel32.dll"])
+    (root / "EasyAntiCheat").mkdir()
+    (root / "EasyAntiCheat/EasyAntiCheat_EOS_Setup.exe").write_bytes(b"MZ")
+    gz.cmd_add(args(source=str(root)))
+    assert "EasyAntiCheat" in capsys.readouterr().out
+    assert gz.read_registry()["online-game"]["exe"].endswith("Game.exe")
